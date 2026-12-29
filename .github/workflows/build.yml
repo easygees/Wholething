@@ -1,0 +1,45 @@
+name: Build Wholphin with info button
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mine
+      - uses: actions/checkout@v4
+        with:
+          repository: damontecres/Wholphin
+          ref: 993188ddde026df7a4e5338cf82d2f57d78a48fe
+          fetch-depth: 0
+          path: app-src
+      - name: Add the info button
+        working-directory: app-src
+        run: git apply ../mine/info-button.patch
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools build-tools;36.0.0 ndk;29.0.14206865"
+      - name: Build
+        working-directory: app-src
+        env:
+          ORG_GRADLE_PROJECT_WholphinExtensionsUsername: ${{ github.actor }}
+          ORG_GRADLE_PROJECT_WholphinExtensionsPassword: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$ANDROID_SDK_ROOT/ndk/29.0.14206865" >> $GITHUB_PATH
+          export PATH="$PATH:$ANDROID_SDK_ROOT/ndk/29.0.14206865:$ANDROID_SDK_ROOT/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ./gradlew assembleDefaultDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wholphin-info-apk
+          path: app-src/app/build/outputs/apk/**/*.apk
