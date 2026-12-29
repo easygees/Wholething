@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: damontecres/Wholphin
-          ref: 993188ddde026df7a4e5338cf82d2f57d78a48fe
+          ref: v1.1.2 993188ddde026df7a4e5338cf82d2f57d78a48fe
           fetch-depth: 0
           path: app-src
       - name: Add the info button
