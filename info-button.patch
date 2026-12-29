@@ -1,0 +1,449 @@
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/services/SuggestionsWorker.kt b/app/src/main/java/com/github/damontecres/wholphin/services/SuggestionsWorker.kt
+index e0dd472f..e2a1c05c 100644
+--- a/app/src/main/java/com/github/damontecres/wholphin/services/SuggestionsWorker.kt
++++ b/app/src/main/java/com/github/damontecres/wholphin/services/SuggestionsWorker.kt
+@@ -28,6 +28,7 @@ import org.jellyfin.sdk.model.api.BaseItemKind
+ import org.jellyfin.sdk.model.api.CollectionType
+ import org.jellyfin.sdk.model.api.ItemFields
+ import org.jellyfin.sdk.model.api.ItemSortBy
++import org.jellyfin.sdk.model.api.PersonKind
+ import org.jellyfin.sdk.model.api.SortOrder
+ import org.jellyfin.sdk.model.api.request.GetItemsRequest
+ import org.jellyfin.sdk.model.serializer.toUUIDOrNull
+@@ -211,6 +212,10 @@ class SuggestionsWorker
+             }
+         }
+ 
++        /**
++         * Picks unwatched items that best match the watch history: genres, directors and actors,
++         * weighted towards recent viewing, plus community rating. A few slots stay random.
++         */
+         private suspend fun fetchSuggestions(
+             coroutineContext: CoroutineContext,
+             parentId: UUID,
+@@ -221,36 +226,56 @@ class SuggestionsWorker
+             coroutineScope {
+                 val isSeries = itemKind == BaseItemKind.SERIES
+                 val historyItemType = if (isSeries) BaseItemKind.EPISODE else itemKind
++                val detailFields = listOf(ItemFields.GENRES, ItemFields.PEOPLE)
+ 
+-                val contextualLimit = (itemsPerRow * 0.4).toInt().coerceAtLeast(1)
+-                val randomLimit = (itemsPerRow * 0.3).toInt().coerceAtLeast(1)
+-                val freshLimit = (itemsPerRow * 0.3).toInt().coerceAtLeast(1)
+-
+-                val historyDeferred =
+-                    async(coroutineContext) {
++                // Most recently watched first; many episodes collapse into one series
++                val watchedIds =
++                    withContext(coroutineContext) {
+                         fetchItems(
+                             parentId = parentId,
+                             userId = userId,
+                             itemKind = historyItemType,
+                             sortBy = ItemSortBy.DATE_PLAYED,
++                            sortOrder = SortOrder.DESCENDING,
+                             isPlayed = true,
+-                            limit = 20,
+-                            extraFields = listOf(ItemFields.GENRES),
+-                        ).distinctBy { it.relevantId }.take(3)
++                            limit = if (isSeries) 200 else 30,
++                        ).map { it.relevantId }.distinct().take(30)
+                     }
+ 
+-                val seedItems = historyDeferred.await()
+-
+-                val allGenreIds =
+-                    seedItems
+-                        .flatMap { it.genreItems?.mapNotNull { g -> g.id } ?: emptyList() }
+-                        .distinct()
++                // Episodes often lack genres and people, so read them from the series
++                val seeds =
++                    if (watchedIds.isEmpty()) {
++                        emptyList()
++                    } else {
++                        withContext(coroutineContext) {
++                            GetItemsRequestHandler
++                                .execute(
++                                    api,
++                                    GetItemsRequest(userId = userId, ids = watchedIds, fields = detailFields),
++                                ).content.items
++                                .orEmpty()
++                                .sortedBy { watchedIds.indexOf(it.id) }
++                        }
++                    }
+ 
+-                val excludeIds = seedItems.mapTo(HashSet()) { it.relevantId }
++                val genreWeights = HashMap<UUID, Double>()
++                val personWeights = HashMap<UUID, Double>()
++                seeds.forEachIndexed { index, seed ->
++                    val recency = 1.0 / (1.0 + index * 0.15)
++                    seed.genreItems?.forEach { genreWeights.merge(it.id, recency, Double::plus) }
++                    keyPeople(seed).forEach { (id, weight) ->
++                        personWeights.merge(id, recency * weight, Double::plus)
++                    }
++                }
++                val topGenres =
++                    genreWeights.entries
++                        .sortedByDescending { it.value }
++                        .take(5)
++                        .map { it.key }
+ 
+-                val contextualDeferred =
++                val matchingDeferred =
+                     async(coroutineContext) {
+-                        if (allGenreIds.isEmpty()) {
++                        if (topGenres.isEmpty()) {
+                             emptyList()
+                         } else {
+                             fetchItems(
+@@ -259,52 +284,81 @@ class SuggestionsWorker
+                                 itemKind = itemKind,
+                                 sortBy = ItemSortBy.RANDOM,
+                                 isPlayed = false,
+-                                limit = contextualLimit,
+-                                genreIds = allGenreIds,
+-                                excludeItemIds = excludeIds.toList(),
++                                limit = 120,
++                                genreIds = topGenres,
++                                excludeItemIds = watchedIds,
++                                extraFields = detailFields,
+                             )
+                         }
+                     }
+-
+-                val randomDeferred =
++                val freshDeferred =
+                     async(coroutineContext) {
+                         fetchItems(
+                             parentId = parentId,
+                             userId = userId,
+                             itemKind = itemKind,
+-                            sortBy = ItemSortBy.RANDOM,
++                            sortBy = ItemSortBy.DATE_CREATED,
++                            sortOrder = SortOrder.DESCENDING,
+                             isPlayed = false,
+-                            limit = randomLimit,
++                            limit = 30,
++                            extraFields = detailFields,
+                         )
+                     }
+-
+-                val freshDeferred =
++                val randomDeferred =
+                     async(coroutineContext) {
+                         fetchItems(
+                             parentId = parentId,
+                             userId = userId,
+                             itemKind = itemKind,
+-                            sortBy = ItemSortBy.DATE_CREATED,
+-                            sortOrder = SortOrder.DESCENDING,
++                            sortBy = ItemSortBy.RANDOM,
+                             isPlayed = false,
+-                            limit = freshLimit,
++                            limit = itemsPerRow,
+                         )
+                     }
++
++                val matching = matchingDeferred.await()
++                val fresh = freshDeferred.await()
++                val random = randomDeferred.await()
++
+                 withContext(WholphinDispatchers.Default) {
+-                    val contextual = contextualDeferred.await()
+-                    val random = randomDeferred.await()
+-                    val fresh = freshDeferred.await()
++                    val watched = watchedIds.toHashSet()
++                    val maxGenre = genreWeights.values.maxOrNull() ?: 1.0
++                    val maxPerson = personWeights.values.maxOrNull() ?: 1.0
++
++                    fun score(item: BaseItemDto): Double {
++                        val genres = item.genreItems.orEmpty()
++                        val genreScore =
++                            genres.sumOf { genreWeights[it.id] ?: 0.0 } / maxGenre /
++                                kotlin.math.sqrt(genres.size.coerceAtLeast(1).toDouble())
++                        val peopleScore = keyPeople(item).sumOf { (personWeights[it.first] ?: 0.0) / maxPerson }
++                        val rating = (item.communityRating ?: 6f) / 10.0
++                        return 2.0 * genreScore + peopleScore + 1.5 * rating + Math.random() * 0.4
++                    }
+ 
+-                    (contextual + fresh + random)
+-                        .asSequence()
++                    val ranked =
++                        (matching + fresh)
++                            .distinctBy { it.id }
++                            .filterNot { watched.contains(it.relevantId) }
++                            .map { it to score(it) }
++                            .sortedByDescending { it.second }
++                            .map { it.first }
++                    val surprises = (itemsPerRow / 5).coerceAtLeast(1)
++
++                    (ranked.take(itemsPerRow - surprises) + random + ranked)
+                         .distinctBy { it.id }
+-                        .filterNot { excludeIds.contains(it.relevantId) }
+-                        .toList()
+-                        .shuffled()
++                        .filterNot { watched.contains(it.relevantId) }
+                         .take(itemsPerRow)
+                 }
+             }
+ 
++        /** Directors count more than actors; only the top billed actors are considered */
++        private fun keyPeople(item: BaseItemDto): List<Pair<UUID, Double>> {
++            val people = item.people.orEmpty()
++            val directors = people.filter { it.type == PersonKind.DIRECTOR }.map { it.id to 1.0 }
++            val actors = people.filter { it.type == PersonKind.ACTOR }.take(5).map { it.id to 0.5 }
++            return (directors + actors).distinctBy { it.first }
++        }
++
+         private suspend fun fetchItems(
+             parentId: UUID,
+             userId: UUID,
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackDialog.kt b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackDialog.kt
+index 3165246f..965058e1 100644
+--- a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackDialog.kt
++++ b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackDialog.kt
+@@ -63,6 +63,7 @@ enum class PlaybackDialogType {
+     VIDEO_SCALE,
+     SUBTITLE_DELAY,
+     BITRATE,
++    INFO,
+ }
+ 
+ data class PlaybackSettings(
+@@ -283,6 +284,9 @@ fun PlaybackDialog(
+             }
+         }
+ 
++        // Shown by PlaybackInfoDialog from PlaybackPage
++        PlaybackDialogType.INFO -> {}
++
+         PlaybackDialogType.BITRATE -> {
+             val choices =
+                 AppPreference.bitrateValues.map { bitrate ->
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackInfoDialog.kt b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackInfoDialog.kt
+new file mode 100644
+index 00000000..188f9c7f
+--- /dev/null
++++ b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackInfoDialog.kt
+@@ -0,0 +1,146 @@
++package com.github.damontecres.wholphin.ui.playback
++
++import androidx.compose.foundation.background
++import androidx.compose.foundation.focusable
++import androidx.compose.foundation.gestures.animateScrollBy
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.fillMaxHeight
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.focus.FocusRequester
++import androidx.compose.ui.focus.focusRequester
++import androidx.compose.ui.input.key.Key
++import androidx.compose.ui.input.key.KeyEventType
++import androidx.compose.ui.input.key.key
++import androidx.compose.ui.input.key.onKeyEvent
++import androidx.compose.ui.input.key.type
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.window.Dialog
++import androidx.compose.ui.window.DialogProperties
++import androidx.tv.material3.MaterialTheme
++import androidx.tv.material3.Text
++import com.github.damontecres.wholphin.ui.AppColors
++import com.github.damontecres.wholphin.ui.tryRequestFocus
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.launch
++import org.jellyfin.sdk.model.api.BaseItemDto
++import org.jellyfin.sdk.model.api.MediaSourceInfo
++import org.jellyfin.sdk.model.api.MediaStreamType
++import org.jellyfin.sdk.model.api.PersonKind
++import timber.log.Timber
++import java.util.Locale
++import java.util.UUID
++
++/** Synopsis, cast, director, year, rating and resolution of what is playing */
++@Composable
++fun PlaybackInfoDialog(
++    playback: CurrentPlayback,
++    loadItem: suspend (UUID) -> BaseItemDto,
++    onDismissRequest: () -> Unit,
++) {
++    // Start with what is already known, then replace with the full server item
++    var item by remember(playback.itemId) { mutableStateOf(playback.item.data) }
++    LaunchedEffect(playback.itemId) {
++        try {
++            item = loadItem(playback.itemId)
++        } catch (ex: CancellationException) {
++            throw ex
++        } catch (ex: Exception) {
++            Timber.w(ex, "Could not load item details")
++        }
++    }
++    val scroll = rememberScrollState()
++    val scope = rememberCoroutineScope()
++    val focusRequester = remember { FocusRequester() }
++
++    Dialog(
++        onDismissRequest = onDismissRequest,
++        properties = DialogProperties(usePlatformDefaultWidth = false),
++    ) {
++        LaunchedEffect(Unit) { focusRequester.tryRequestFocus() }
++        Column(
++            verticalArrangement = Arrangement.spacedBy(12.dp),
++            modifier =
++                Modifier
++                    .fillMaxWidth(.6f)
++                    .fillMaxHeight(.8f)
++                    .background(AppColors.TransparentBlack75, RoundedCornerShape(16.dp))
++                    .focusRequester(focusRequester)
++                    .onKeyEvent {
++                        val step =
++                            when (it.key) {
++                                Key.DirectionDown -> 200f
++                                Key.DirectionUp -> -200f
++                                else -> return@onKeyEvent false
++                            }
++                        if (it.type == KeyEventType.KeyDown) {
++                            scope.launch { scroll.animateScrollBy(step) }
++                        }
++                        true
++                    }.focusable()
++                    .verticalScroll(scroll)
++                    .padding(24.dp),
++        ) {
++            val title =
++                if (item.seriesName != null) "${item.seriesName} - ${item.name}" else item.name.orEmpty()
++            InfoText(title, large = true)
++            val facts =
++                listOfNotNull(
++                    item.productionYear?.toString(),
++                    item.officialRating,
++                    item.communityRating?.let { String.format(Locale.getDefault(), "\u2605 %.1f", it) },
++                    resolutionLabel(playback.mediaSourceInfo),
++                )
++            InfoText(facts.joinToString("   \u2022   "))
++            InfoText(item.overview ?: "No synopsis available")
++            val people = item.people.orEmpty()
++            val directors = people.filter { it.type == PersonKind.DIRECTOR }.mapNotNull { it.name }
++            if (directors.isNotEmpty()) InfoText("Director: " + directors.joinToString())
++            val cast =
++                people
++                    .filter { it.type == PersonKind.ACTOR || it.type == PersonKind.GUEST_STAR }
++                    .take(12)
++                    .mapNotNull { p -> p.name?.let { n -> if (p.role.isNullOrBlank()) n else "$n (${p.role})" } }
++            if (cast.isNotEmpty()) InfoText("Cast: " + cast.joinToString())
++        }
++    }
++}
++
++@Composable
++private fun InfoText(
++    text: String,
++    large: Boolean = false,
++) {
++    Text(
++        text = text,
++        color = androidx.compose.ui.graphics.Color.White,
++        style = if (large) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.bodyLarge,
++    )
++}
++
++/** Resolution of the source file, which may differ from a transcoded stream */
++private fun resolutionLabel(source: MediaSourceInfo): String? {
++    val video = source.mediaStreams?.firstOrNull { it.type == MediaStreamType.VIDEO } ?: return null
++    val width = video.width ?: 0
++    val height = video.height ?: 0
++    return when {
++        width >= 3800 || height >= 2100 -> "4K"
++        width >= 2500 || height >= 1400 -> "1440p"
++        width >= 1800 || height >= 1000 -> "1080p"
++        width >= 1200 || height >= 700 -> "720p HD"
++        height > 0 -> "SD (${height}p)"
++        else -> null
++    }
++}
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackPage.kt b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackPage.kt
+index 86d64651..29236d3a 100644
+--- a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackPage.kt
++++ b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackPage.kt
+@@ -738,7 +738,19 @@ fun PlaybackPageContent(
+         }
+     }
+ 
+-    playbackDialog?.let { type ->
++    val infoPlayback = state.currentPlayback
++    if (playbackDialog == PlaybackDialogType.INFO && infoPlayback != null) {
++        PlaybackInfoDialog(
++            playback = infoPlayback,
++            loadItem = viewModel::getItemDetails,
++            onDismissRequest = {
++                playbackDialog = null
++                controllerViewState.pulseControls()
++            },
++        )
++    }
++
++    playbackDialog?.takeIf { it != PlaybackDialogType.INFO }?.let { type ->
+         PlaybackDialog(
+             type = type,
+             settings =
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackViewModel.kt b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackViewModel.kt
+index ea1f40bb..b1d9e174 100644
+--- a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackViewModel.kt
++++ b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackViewModel.kt
+@@ -168,6 +168,9 @@ class PlaybackViewModel
+ 
+         val currentPlayer = MutableStateFlow<PlayerInstance?>(null)
+ 
++        /** Full item from the server, including overview and people */
++        suspend fun getItemDetails(id: UUID) = api.userLibraryApi.getItem(id).content
++
+         internal lateinit var player: Player
+ 
+         private var mediaSession: MediaSession? = null
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/overlay/PlaybackControls.kt b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/overlay/PlaybackControls.kt
+index 45fcdd4c..cdb9011b 100644
+--- a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/overlay/PlaybackControls.kt
++++ b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/overlay/PlaybackControls.kt
+@@ -353,6 +353,16 @@ fun LeftPlaybackButtons(
+             onControllerInteraction = onControllerInteraction,
+             modifier = Modifier,
+         )
++        PlaybackButton(
++            iconRes = R.drawable.vector_playback_info,
++            onClick = {
++                onControllerInteraction.invoke()
++                onClickPlaybackDialogType.invoke(PlaybackDialogType.INFO)
++            },
++            enabled = true,
++            onControllerInteraction = onControllerInteraction,
++            modifier = Modifier,
++        )
+     }
+ }
+ 
+diff --git a/app/src/main/res/drawable/vector_playback_info.xml b/app/src/main/res/drawable/vector_playback_info.xml
+new file mode 100644
+index 00000000..b129d0a7
+--- /dev/null
++++ b/app/src/main/res/drawable/vector_playback_info.xml
+@@ -0,0 +1,9 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="#FFFFFFFF"
++        android:pathData="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-6h2v6zM13,9h-2L11,7h2v2z" />
++</vector>
