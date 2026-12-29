@@ -1,3 +1,203 @@
+diff --git a/app/src/main/java/com/github/damontecres/wholphin/services/SuggestionsWorker.kt b/app/src/main/java/com/github/damontecres/wholphin/services/SuggestionsWorker.kt
+index 54dcd942..1f13422f 100644
+--- a/app/src/main/java/com/github/damontecres/wholphin/services/SuggestionsWorker.kt
++++ b/app/src/main/java/com/github/damontecres/wholphin/services/SuggestionsWorker.kt
+@@ -28,6 +28,7 @@ import org.jellyfin.sdk.model.api.BaseItemKind
+ import org.jellyfin.sdk.model.api.CollectionType
+ import org.jellyfin.sdk.model.api.ItemFields
+ import org.jellyfin.sdk.model.api.ItemSortBy
++import org.jellyfin.sdk.model.api.PersonKind
+ import org.jellyfin.sdk.model.api.SortOrder
+ import org.jellyfin.sdk.model.api.request.GetItemsRequest
+ import org.jellyfin.sdk.model.serializer.toUUIDOrNull
+@@ -211,6 +212,10 @@ class SuggestionsWorker
+             }
+         }
+ 
++        /**
++         * Picks unwatched items that best match the watch history: genres, directors and actors,
++         * weighted towards recent viewing, plus community rating. A few slots stay random.
++         */
+         private suspend fun fetchSuggestions(
+             coroutineContext: CoroutineContext,
+             parentId: UUID,
+@@ -221,36 +226,56 @@ class SuggestionsWorker
+             coroutineScope {
+                 val isSeries = itemKind == BaseItemKind.SERIES
+                 val historyItemType = if (isSeries) BaseItemKind.EPISODE else itemKind
++                val detailFields = listOf(ItemFields.GENRES, ItemFields.PEOPLE)
+ 
+-                val contextualLimit = (itemsPerRow * 0.4).toInt().coerceAtLeast(1)
+-                val randomLimit = (itemsPerRow * 0.3).toInt().coerceAtLeast(1)
+-                val freshLimit = (itemsPerRow * 0.3).toInt().coerceAtLeast(1)
+-
+-                val historyDeferred =
+-                    async(coroutineContext) {
++                // Most recently watched first; many episodes collapse into one series
++                val watchedIds =
++                    withContext(coroutineContext) {
+                         fetchItems(
+                             parentId = parentId,
+                             userId = userId,
+                             itemKind = historyItemType,
+                             sortBy = ItemSortBy.DATE_PLAYED,
++                            sortOrder = SortOrder.DESCENDING,
+                             isPlayed = true,
+-                            limit = 20,
+-                            extraFields = listOf(ItemFields.GENRES),
+-                        ).distinctBy { it.relevantId }.take(3)
++                            limit = if (isSeries) 200 else 30,
++                        ).map { it.relevantId }.distinct().take(30)
+                     }
+ 
+-                val seedItems = historyDeferred.await()
+-
+-                val allGenreIds =
+-                    seedItems
+-                        .flatMap { it.genreItems?.mapNotNull { g -> g.id } ?: emptyList() }
+-                        .distinct()
++                // Episodes often lack genres and people, so read them from the series
++                val seeds =
++                    if (watchedIds.isEmpty()) {
++                        emptyList()
++                    } else {
++                        withContext(coroutineContext) {
++                            GetItemsRequestHandler
++                                .execute(
++                                    api,
++                                    GetItemsRequest(userId = userId, ids = watchedIds, fields = detailFields),
++                                ).content.items
++                                .orEmpty()
++                                .sortedBy { watchedIds.indexOf(it.id) }
++                        }
++                    }
+ 
+-                val excludeIds = seedItems.mapTo(HashSet()) { it.relevantId }
++                val genreWeights = HashMap<UUID, Double>()
++                val personWeights = HashMap<UUID, Double>()
++                seeds.forEachIndexed { index, seed ->
++                    val recency = 1.0 / (1.0 + index * 0.15)
++                    seed.genreItems?.forEach { genreWeights.merge(it.id, recency, Double::plus) }
++                    keyPeople(seed).forEach { (id, weight) ->
++                        personWeights.merge(id, recency * weight, Double::plus)
++                    }
++                }
++                val topGenres =
++                    genreWeights.entries
++                        .sortedByDescending { it.value }
++                        .take(5)
++                        .map { it.key }
+ 
+-                val contextualDeferred =
++                val matchingDeferred =
+                     async(coroutineContext) {
+-                        if (allGenreIds.isEmpty()) {
++                        if (topGenres.isEmpty()) {
+                             emptyList()
+                         } else {
+                             fetchItems(
+@@ -259,52 +284,81 @@ class SuggestionsWorker
+                                 itemKind = itemKind,
+                                 sortBy = ItemSortBy.RANDOM,
+                                 isPlayed = false,
+-                                limit = contextualLimit,
+-                                genreIds = allGenreIds,
+-                                excludeItemIds = excludeIds.toList(),
++                                limit = 120,
++                                genreIds = topGenres,
++                                excludeItemIds = watchedIds,
++                                extraFields = detailFields,
+                             )
+                         }
+                     }
+-
+-                val randomDeferred =
++                val freshDeferred =
+                     async(coroutineContext) {
+                         fetchItems(
+                             parentId = parentId,
+                             userId = userId,
+                             itemKind = itemKind,
+-                            sortBy = ItemSortBy.RANDOM,
++                            sortBy = ItemSortBy.DATE_CREATED,
++                            sortOrder = SortOrder.DESCENDING,
+                             isPlayed = false,
+-                            limit = randomLimit,
++                            limit = 30,
++                            extraFields = detailFields,
+                         )
+                     }
+-
+-                val freshDeferred =
++                val randomDeferred =
+                     async(coroutineContext) {
+                         fetchItems(
+                             parentId = parentId,
+                             userId = userId,
+                             itemKind = itemKind,
+-                            sortBy = ItemSortBy.DATE_CREATED,
+-                            sortOrder = SortOrder.DESCENDING,
++                            sortBy = ItemSortBy.RANDOM,
+                             isPlayed = false,
+-                            limit = freshLimit,
++                            limit = itemsPerRow,
+                         )
+                     }
++
++                val matching = matchingDeferred.await()
++                val fresh = freshDeferred.await()
++                val random = randomDeferred.await()
++
+                 withContext(WholphinDispatchers.Default) {
+-                    val contextual = contextualDeferred.await()
+-                    val random = randomDeferred.await()
+-                    val fresh = freshDeferred.await()
++                    val watched = watchedIds.toHashSet()
++                    val maxGenre = genreWeights.values.maxOrNull() ?: 1.0
++                    val maxPerson = personWeights.values.maxOrNull() ?: 1.0
++
++                    fun score(item: BaseItemDto): Double {
++                        val genres = item.genreItems.orEmpty()
++                        val genreScore =
++                            genres.sumOf { genreWeights[it.id] ?: 0.0 } / maxGenre /
++                                kotlin.math.sqrt(genres.size.coerceAtLeast(1).toDouble())
++                        val peopleScore = keyPeople(item).sumOf { (personWeights[it.first] ?: 0.0) / maxPerson }
++                        val rating = (item.communityRating ?: 6f) / 10.0
++                        return 2.0 * genreScore + peopleScore + 1.5 * rating + Math.random() * 0.4
++                    }
+ 
+-                    (contextual + fresh + random)
+-                        .asSequence()
++                    val ranked =
++                        (matching + fresh)
++                            .distinctBy { it.id }
++                            .filterNot { watched.contains(it.relevantId) }
++                            .map { it to score(it) }
++                            .sortedByDescending { it.second }
++                            .map { it.first }
++                    val surprises = (itemsPerRow / 5).coerceAtLeast(1)
++
++                    (ranked.take(itemsPerRow - surprises) + random + ranked)
+                         .distinctBy { it.id }
+-                        .filterNot { excludeIds.contains(it.relevantId) }
+-                        .toList()
+-                        .shuffled()
++                        .filterNot { watched.contains(it.relevantId) }
+                         .take(itemsPerRow)
+                 }
+             }
+ 
++        /** Directors count more than actors; only the top billed actors are considered */
++        private fun keyPeople(item: BaseItemDto): List<Pair<UUID, Double>> {
++            val people = item.people.orEmpty()
++            val directors = people.filter { it.type == PersonKind.DIRECTOR }.map { it.id to 1.0 }
++            val actors = people.filter { it.type == PersonKind.ACTOR }.take(5).map { it.id to 0.5 }
++            return (directors + actors).distinctBy { it.first }
++        }
++
+         private suspend fun fetchItems(
+             parentId: UUID,
+             userId: UUID,
 diff --git a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackDialog.kt b/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackDialog.kt
 index 3165246f..965058e1 100644
 --- a/app/src/main/java/com/github/damontecres/wholphin/ui/playback/PlaybackDialog.kt
@@ -247,3 +447,4 @@ index 00000000..b129d0a7
 +        android:fillColor="#FFFFFFFF"
 +        android:pathData="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-6h2v6zM13,9h-2L11,7h2v2z" />
 +</vector>
+ 
